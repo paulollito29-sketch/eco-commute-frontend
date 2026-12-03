@@ -47,4 +47,42 @@ describe('TripsComponent', () => {
   it('renderiza sin lanzar errores', () => {
     expect(() => fixture.detectChanges()).not.toThrow();
   });
+
+  it('permite editar la distancia con decimales sin que se sobrescriba al elegir un lugar', () => {
+    component.onDistanceChange('3.28');
+    expect(component.form.distanceKm).toBe(3.28);
+
+    component.selectTripOrigin('Surco');
+    expect(component.form.distanceKm).toBe(3.28);
+  });
+
+  it('conserva la distancia al editar un viaje y permite modificarla libremente', () => {
+    component.startEdit({
+      id: 'trip-99',
+      transportMode: 'BICYCLE',
+      modeDisplayName: 'Bicicleta',
+      originName: 'San Isidro',
+      originLat: -12.0965,
+      originLng: -77.0285,
+      destinationName: 'Miraflores',
+      destinationLat: -12.1215,
+      destinationLng: -77.0298,
+      distanceKm: 7.45,
+      durationMinutes: 25,
+      baselineCo2Grams: 1267,
+      co2EmittedGrams: 0,
+      co2SavedGrams: 1267,
+      caloriesBurned: 261,
+      pointsEarned: 38,
+      suspicious: false,
+      suspiciousReason: null,
+      completedAt: new Date().toISOString()
+    });
+    expect(component.form.distanceKm).toBe(7.45);
+
+    component.onDistanceChange('9,75');
+    expect(component.form.distanceKm).toBe(9.75);
+    component.selectTripDest('Barranco');
+    expect(component.form.distanceKm).toBe(9.75);
+  });
 });

@@ -67,10 +67,12 @@ export interface CoordinateRequest {
   longitude: number;
 }
 
+export type RouteProfileSelection = TransportMode | 'CAR';
+
 export interface RoutePlanRequest {
   origin: CoordinateRequest;
   destination: CoordinateRequest;
-  selectedProfile: 'BICYCLE' | 'WALKING' | 'CAR';
+  selectedProfile: RouteProfileSelection;
   enableAiOptimization: boolean;
 }
 

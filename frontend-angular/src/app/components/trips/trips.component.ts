@@ -171,11 +171,21 @@ type ModeFilter = TransportMode | 'ALL';
               <div class="form-row-2">
                 <mat-form-field appearance="outline">
                   <mat-label>{{ i18n.t('trips.distanceKm') }}</mat-label>
-                  <input matInput type="number" step="0.1" min="0.1" [(ngModel)]="form.distanceKm" name="distanceKm" required />
+                  <input
+                    matInput
+                    type="number"
+                    step="any"
+                    min="0.1"
+                    inputmode="decimal"
+                    [ngModel]="form.distanceKm"
+                    (ngModelChange)="onDistanceChange($event)"
+                    name="distanceKm"
+                    required
+                  />
                 </mat-form-field>
                 <mat-form-field appearance="outline">
                   <mat-label>{{ i18n.t('trips.durationMin') }}</mat-label>
-                  <input matInput type="number" min="1" [(ngModel)]="form.durationMinutes" name="durationMinutes" required />
+                  <input matInput type="number" step="1" min="1" [(ngModel)]="form.durationMinutes" name="durationMinutes" required />
                 </mat-form-field>
               </div>
             </div>
@@ -381,6 +391,7 @@ export class TripsComponent implements OnInit {
 
   private tripOriginTimer: ReturnType<typeof setTimeout> | null = null;
   private tripDestTimer: ReturnType<typeof setTimeout> | null = null;
+  private distanceEditedManually = false;
   tripOriginSuggestions: LimaPlaceSuggestion[] = [];
   tripDestSuggestions: LimaPlaceSuggestion[] = [];
 
@@ -443,7 +454,20 @@ export class TripsComponent implements OnInit {
     this.recomputeTripDistanceAndDuration();
   }
 
+  onDistanceChange(raw: number | string | null): void {
+    this.distanceEditedManually = true;
+    if (raw === null || raw === '') {
+      this.form.distanceKm = raw as unknown as number;
+      return;
+    }
+    const parsed = typeof raw === 'number' ? raw : Number(String(raw).replace(',', '.'));
+    if (!Number.isNaN(parsed)) {
+      this.form.distanceKm = parsed;
+    }
+  }
+
   private recomputeTripDistanceAndDuration(): void {
+    if (this.distanceEditedManually) return;
     const oLat = this.form.originLat;
     const oLng = this.form.originLng;
     const dLat = this.form.destinationLat;
@@ -562,9 +586,14 @@ export class TripsComponent implements OnInit {
       this.api.showErrorPopup(check.error);
       return;
     }
+    const payload: TripRequest = {
+      ...this.form,
+      distanceKm: Number(this.form.distanceKm),
+      durationMinutes: Number(this.form.durationMinutes)
+    };
     if (this.editingTripId) {
       const id = this.editingTripId;
-      this.api.updateTrip(id, this.form).subscribe({
+      this.api.updateTrip(id, payload).subscribe({
         next: updated => {
           this.feedbackMsg = this.i18n.tn('trips.updatedMsg', {
             origin: updated.originName,
@@ -572,18 +601,20 @@ export class TripsComponent implements OnInit {
             co2: Math.round(updated.co2SavedGrams)
           });
           this.editingTripId = null;
+          this.distanceEditedManually = false;
           this.loadTrips();
         },
         error: err => this.showError(err)
       });
     } else {
-      this.api.recordTrip(this.form).subscribe({
+      this.api.recordTrip(payload).subscribe({
         next: created => {
           this.feedbackMsg = this.i18n.tn('trips.createdMsg', {
             co2: Math.round(created.co2SavedGrams),
             points: created.pointsEarned
           });
           this.justAddedId = created.id;
+          this.distanceEditedManually = false;
           setTimeout(() => (this.justAddedId = null), 2400);
           this.flyPoints(created.pointsEarned);
           this.loadTrips();
@@ -643,6 +674,7 @@ export class TripsComponent implements OnInit {
 
   startEdit(t: TripResponse): void {
     this.editingTripId = t.id;
+    this.distanceEditedManually = true;
     this.form = {
       transportMode: t.transportMode,
       originName: t.originName,
@@ -659,6 +691,7 @@ export class TripsComponent implements OnInit {
 
   cancelEdit(): void {
     this.editingTripId = null;
+    this.distanceEditedManually = false;
     this.feedbackMsg = '';
   }
 

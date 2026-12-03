@@ -1,4 +1,4 @@
-import { Injectable } from '@angular/core';
+import { Injectable, OnDestroy } from '@angular/core';
 import { HttpClient, HttpParams } from '@angular/common/http';
 import { MatSnackBar } from '@angular/material/snack-bar';
 import { BehaviorSubject, Observable, catchError, from, map, of, startWith, switchMap, tap, throwError, timeout } from 'rxjs';
@@ -62,11 +62,31 @@ const MODE_KCAL_PER_KM: Record<TransportMode, number> = {
   CAR_SOLO: 0
 };
 
+const MODE_SPEED_KMH: Record<TransportMode, number> = {
+  WALKING: 4.8,
+  BICYCLE: 16,
+  ELECTRIC_SCOOTER: 20,
+  PUBLIC_TRANSIT: 18,
+  CARPOOL: 24,
+  CAR_SOLO: 24
+};
+
+const DIRECT_ROUTE_TITLES: Record<TransportMode, string> = {
+  BICYCLE: 'Bicicleta Directa',
+  WALKING: 'Caminata Directa',
+  ELECTRIC_SCOOTER: 'Scooter Eléctrico Directo',
+  PUBLIC_TRANSIT: 'Transporte Público Directo',
+  CARPOOL: 'Auto Compartido Directo',
+  CAR_SOLO: 'Vehículo Eficiente'
+};
+
 @Injectable({ providedIn: 'root' })
-export class ApiService {
+export class ApiService implements OnDestroy {
+  private destroyed = false;
   private backendOnlineSubject = new BehaviorSubject<boolean>(false);
   backendOnline$ = this.backendOnlineSubject.asObservable();
   private cachedLiveLeaderboard: LeaderboardEntry[] | null = null;
+  private routePlanCache = new Map<string, RoutePlanResponse>();
 
   // Resilient local state mirrors DataInitializer.java exact values
   private localTrips: TripResponse[] = [
@@ -372,10 +392,15 @@ export class ApiService {
 
   /** Muestra un popup de error (evita repetir el mismo mensaje en ráfaga). */
   showErrorPopup(message: string): void {
+    if (this.destroyed) return;
     const now = Date.now();
     if (message === this.lastPopup.message && now - this.lastPopup.at < 8000) return;
     this.lastPopup = { message, at: now };
     this.snackBar.open(message, this.i18n.t('api.close'), { duration: 6000, panelClass: 'snackbar-error' });
+  }
+
+  ngOnDestroy(): void {
+    this.destroyed = true;
   }
 
   /**
@@ -443,14 +468,40 @@ export class ApiService {
   }
 
   private profileMode(req: RoutePlanRequest): TransportMode {
-    return req.selectedProfile === 'WALKING' ? 'WALKING' : req.selectedProfile === 'CAR' ? 'CAR_SOLO' : 'BICYCLE';
+    return req.selectedProfile === 'CAR' || req.selectedProfile === 'CAR_SOLO'
+      ? 'CAR_SOLO'
+      : (req.selectedProfile || 'BICYCLE');
+  }
+
+  private toBackendRouteProfile(mode: TransportMode): 'BICYCLE' | 'WALKING' | 'CAR' {
+    if (mode === 'WALKING') return 'WALKING';
+    if (mode === 'CAR_SOLO' || mode === 'CARPOOL' || mode === 'PUBLIC_TRANSIT') return 'CAR';
+    return 'BICYCLE';
+  }
+
+  private routeCacheKey(req: RoutePlanRequest): string {
+    return `${req.origin.latitude.toFixed(4)},${req.origin.longitude.toFixed(4)}->${req.destination.latitude.toFixed(4)},${req.destination.longitude.toFixed(4)}|${this.profileMode(req)}|${req.enableAiOptimization}|${this.i18n.currentLocale}`;
+  }
+
+  getCachedRoutePlan(req: RoutePlanRequest): RoutePlanResponse | null {
+    return this.routePlanCache.get(this.routeCacheKey(req)) ?? null;
+  }
+
+  private cacheRoutePlan(req: RoutePlanRequest, plan: RoutePlanResponse): void {
+    if (this.routePlanCache.size >= 64) {
+      const oldestKey = this.routePlanCache.keys().next().value;
+      if (oldestKey !== undefined) this.routePlanCache.delete(oldestKey);
+    }
+    this.routePlanCache.set(this.routeCacheKey(req), plan);
   }
 
   /** Pide rutas reales por calles al OSRM publico desde el navegador. */
   private async fetchStreetPlan(req: RoutePlanRequest): Promise<{ car: StreetRoute[]; active: StreetRoute[] }> {
     const mode = this.profileMode(req);
     const carPromise = this.fetchStreetRoutes('CAR_SOLO', req);
-    const activePromise = mode === 'CAR_SOLO' ? carPromise : this.fetchStreetRoutes(mode as 'BICYCLE' | 'WALKING', req);
+    const osrmMode: 'BICYCLE' | 'WALKING' | 'CAR_SOLO' =
+      mode === 'WALKING' ? 'WALKING' : mode === 'BICYCLE' || mode === 'ELECTRIC_SCOOTER' ? 'BICYCLE' : 'CAR_SOLO';
+    const activePromise = osrmMode === 'CAR_SOLO' ? carPromise : this.fetchStreetRoutes(osrmMode, req);
     const [car, active] = await Promise.all([carPromise, activePromise]);
     return { car, active };
   }
@@ -468,6 +519,41 @@ export class ApiService {
     return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
   }
 
+  private computeOptionMetrics(distanceKm: number, baselineCo2: number, mode: TransportMode, bonusPoints: number) {
+    const speed = MODE_SPEED_KMH[mode] ?? 16;
+    const durationMinutes = Math.max(3, Math.round((distanceKm / speed) * 60));
+    const co2EmittedGrams = Math.round(distanceKm * MODE_CO2_G_PER_KM[mode]);
+    const co2SavedGrams = Math.max(0, Math.round(baselineCo2 - co2EmittedGrams));
+    const potentialPoints = mode === 'CAR_SOLO' ? 0 : Math.max(10, Math.round(co2SavedGrams / 10)) + bonusPoints;
+    const caloriesBurned = Math.round(distanceKm * MODE_KCAL_PER_KM[mode]);
+    return { durationMinutes, co2EmittedGrams, co2SavedGrams, potentialPoints, caloriesBurned };
+  }
+
+  private applyModeMetrics(res: RoutePlanResponse, mode: TransportMode): RoutePlanResponse {
+    if (mode !== 'ELECTRIC_SCOOTER' && mode !== 'PUBLIC_TRANSIT' && mode !== 'CARPOOL') {
+      return res;
+    }
+    const baselineCo2 = res.baselineCarRoute?.co2EmittedGrams || Math.round((res.baselineCarRoute?.distanceKm || 0) * 170);
+    const stdMetrics = this.computeOptionMetrics(res.standardProfileRoute.distanceKm, baselineCo2, mode, 0);
+    const greenMetrics = this.computeOptionMetrics(res.aiGreenCorridorRoute.distanceKm, baselineCo2, mode, 10);
+    return {
+      ...res,
+      standardProfileRoute: {
+        ...res.standardProfileRoute,
+        mode,
+        modeDisplayName: MODE_DISPLAY[mode],
+        title: DIRECT_ROUTE_TITLES[mode],
+        ...stdMetrics
+      },
+      aiGreenCorridorRoute: {
+        ...res.aiGreenCorridorRoute,
+        mode,
+        modeDisplayName: MODE_DISPLAY[mode],
+        ...greenMetrics
+      }
+    };
+  }
+
   /**
    * Plan local cuando el backend no responde. Usa la geometria real de OSRM;
    * si tampoco hay OSRM, las rutas quedan sin trazado (nunca lineas rectas).
@@ -482,17 +568,12 @@ export class ApiService {
     const carKm = carRoute?.distanceKm ?? estimatedKm;
     const activeKm = activeRoute?.distanceKm ?? estimatedKm;
     const greenKm = greenRoute?.distanceKm ?? estimatedKm;
-    const speed = mode === 'WALKING' ? 4.8 : mode === 'BICYCLE' ? 16 : 24;
-    const durationFor = (km: number, route?: StreetRoute) =>
-      mode === 'CAR_SOLO' && route ? route.durationMinutes : Math.max(3, Math.round((km / speed) * 60));
-
     const baselineCo2 = Math.round(carKm * 170);
-    const activeCo2 = Math.round(activeKm * MODE_CO2_G_PER_KM[mode]);
-    const greenCo2 = Math.round(greenKm * MODE_CO2_G_PER_KM[mode]);
-    const activeSaved = Math.max(0, baselineCo2 - activeCo2);
-    const greenSaved = Math.max(0, baselineCo2 - greenCo2);
-    const pointsFor = (saved: number) => (mode === 'CAR_SOLO' ? 0 : Math.max(10, Math.round(saved / 10)));
-    const greenKcal = Math.round(greenKm * MODE_KCAL_PER_KM[mode]);
+
+    const stdMetrics = this.computeOptionMetrics(activeKm, baselineCo2, mode, 0);
+    const greenMetrics = this.computeOptionMetrics(greenKm, baselineCo2, mode, mode === 'CAR_SOLO' ? 0 : 10);
+    const stdDuration = mode === 'CAR_SOLO' && activeRoute ? activeRoute.durationMinutes : stdMetrics.durationMinutes;
+    const greenDuration = mode === 'CAR_SOLO' && greenRoute ? greenRoute.durationMinutes : greenMetrics.durationMinutes;
 
     return {
       recommendedRouteId: 'route-ai-green-corridor',
@@ -514,15 +595,12 @@ export class ApiService {
       },
       standardProfileRoute: {
         id: 'route-standard-direct',
-        title: mode === 'WALKING' ? 'Caminata Directa' : mode === 'CAR_SOLO' ? 'Vehículo Eficiente' : 'Bicicleta Directa',
+        title: DIRECT_ROUTE_TITLES[mode],
         mode,
         modeDisplayName: MODE_DISPLAY[mode],
         distanceKm: activeKm,
-        durationMinutes: durationFor(activeKm, activeRoute),
-        co2EmittedGrams: activeCo2,
-        co2SavedGrams: activeSaved,
-        potentialPoints: pointsFor(activeSaved),
-        caloriesBurned: Math.round(activeKm * MODE_KCAL_PER_KM[mode]),
+        ...stdMetrics,
+        durationMinutes: stdDuration,
         isAiRecommended: false,
         aiInsight: null,
         pathCoordinates: activeRoute?.path ?? [],
@@ -534,11 +612,8 @@ export class ApiService {
         mode,
         modeDisplayName: MODE_DISPLAY[mode],
         distanceKm: greenKm,
-        durationMinutes: durationFor(greenKm, greenRoute),
-        co2EmittedGrams: greenCo2,
-        co2SavedGrams: greenSaved,
-        potentialPoints: pointsFor(greenSaved) + (mode === 'CAR_SOLO' ? 0 : 10),
-        caloriesBurned: greenKcal,
+        ...greenMetrics,
+        durationMinutes: greenDuration,
         isAiRecommended: req.enableAiOptimization,
         aiInsight: req.enableAiOptimization
           ? {
@@ -546,9 +621,9 @@ export class ApiService {
               safetyRating: 92,
               shadeTreeCoveragePercent: 68,
               cyclingInfrastructureQuality: mode === 'BICYCLE' ? 'Ciclovía segregada continua' : 'Senda peatonal arbolada',
-              healthBenefitSummary: `${greenKcal} kcal activas`,
-              treesEquivalentFraction: greenSaved / 1000 / 21.77,
-              ecoReasoning: `Recorrido de ${greenKm} km priorizando ciclovías segregadas, calles arboladas y cruces seguros. Evitas ${greenSaved} g de CO₂ frente al auto particular y ganas +10 puntos adicionales por elegir el corredor limpio.`
+              healthBenefitSummary: `${greenMetrics.caloriesBurned} kcal activas`,
+              treesEquivalentFraction: greenMetrics.co2SavedGrams / 1000 / 21.77,
+              ecoReasoning: `Recorrido de ${greenKm} km priorizando ciclovías segregadas, calles arboladas y cruces seguros. Evitas ${greenMetrics.co2SavedGrams} g de CO₂ frente al auto particular y ganas +10 puntos adicionales por elegir el corredor limpio.`
             }
           : null,
         pathCoordinates: greenRoute?.path ?? [],
@@ -601,13 +676,22 @@ export class ApiService {
   }
 
   planRoutes(req: RoutePlanRequest): Observable<RoutePlanResponse> {
-    return this.afterSession(() => this.http.post<RoutePlanResponse>(`${this.base}/api/v1/routes/plan`, req).pipe(
+    const cached = this.getCachedRoutePlan(req);
+    if (cached) {
+      return of(cached);
+    }
+    const mode = this.profileMode(req);
+    const backendReq: RoutePlanRequest = {
+      ...req,
+      selectedProfile: this.toBackendRouteProfile(mode)
+    };
+    return this.afterSession(() => this.http.post<RoutePlanResponse>(`${this.base}/api/v1/routes/plan`, backendReq).pipe(
       // Render puede tardar en despertar después de estar inactivo; esperar
       // permite recibir la recomendación real del backend/Gemini en vez de
       // caer prematuramente al plan local.
       timeout(15000),
       tap(() => this.backendOnlineSubject.next(true)),
-      map(res => ({
+      map(res => this.applyModeMetrics({
         ...res,
         baselineCarRoute: {
           ...res.baselineCarRoute,
@@ -621,17 +705,23 @@ export class ApiService {
           ...res.aiGreenCorridorRoute,
           title: this.stripEmoji(res.aiGreenCorridorRoute.title)
         }
-      })),
+      }, mode)),
       switchMap(res => this.completeStreetPaths(res, req)),
-      catchError(err =>
+      tap(res => {
+        if (this.allStreetPaths(res)) {
+          this.cacheRoutePlan(req, res);
+        }
+      }),
+      catchError(() =>
         from(this.fetchStreetPlan(req)).pipe(
-          switchMap(street => {
+          map(street => {
             const plan = this.buildFallbackRoutePlan(req, street);
-            if (!this.allStreetPaths(plan)) {
+            if (this.allStreetPaths(plan)) {
+              this.cacheRoutePlan(req, plan);
+            } else {
               this.showErrorPopup(this.i18n.t('api.routeUnavailable'));
-              return of(plan);
             }
-            return this.fallbackOn(err, plan, 'api.routeEstimated');
+            return plan;
           })
         )
       )

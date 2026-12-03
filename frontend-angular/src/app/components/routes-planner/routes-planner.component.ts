@@ -194,39 +194,16 @@ interface LimaPreset {
             <label>{{ i18n.t('routes.travelMode') }}</label>
             <div class="mode-pills-vertical" role="group" [attr.aria-label]="i18n.t('routes.travelMode')">
               <button
+                *ngFor="let opt of modeOptions"
                 type="button"
                 class="mode-pill-row"
-                [attr.aria-pressed]="selectedProfile === 'BICYCLE'"
-                [class.selected]="selectedProfile === 'BICYCLE'"
-                (click)="selectedProfile = 'BICYCLE'; calculateRoutes()"
+                [attr.aria-pressed]="selectedProfile === opt.mode"
+                [class.selected]="selectedProfile === opt.mode"
+                (click)="selectedProfile = opt.mode; calculateRoutes()"
               >
-                <app-icon name="bike" [size]="18"></app-icon>
-                <span>{{ i18n.t('routes.modeBike') }}</span>
-                <small>0 g CO₂/km</small>
-              </button>
-
-              <button
-                type="button"
-                class="mode-pill-row"
-                [attr.aria-pressed]="selectedProfile === 'WALKING'"
-                [class.selected]="selectedProfile === 'WALKING'"
-                (click)="selectedProfile = 'WALKING'; calculateRoutes()"
-              >
-                <app-icon name="walk" [size]="18"></app-icon>
-                <span>{{ i18n.t('routes.modeWalk') }}</span>
-                <small>0 g CO₂/km</small>
-              </button>
-
-              <button
-                type="button"
-                class="mode-pill-row"
-                [attr.aria-pressed]="selectedProfile === 'CAR'"
-                [class.selected]="selectedProfile === 'CAR'"
-                (click)="selectedProfile = 'CAR'; calculateRoutes()"
-              >
-                <app-icon name="car" [size]="18"></app-icon>
-                <span>{{ i18n.t('routes.modeCar') }}</span>
-                <small>170 g CO₂/km</small>
+                <app-icon [name]="opt.icon" [size]="18"></app-icon>
+                <span>{{ i18n.t(opt.labelKey) }}</span>
+                <small>{{ opt.emission }}</small>
               </button>
             </div>
           </div>
@@ -399,12 +376,21 @@ export class RoutesPlannerComponent implements OnInit, AfterViewInit, OnDestroy 
   destName = 'Miraflores (Parque Kennedy)';
   destLat = -12.1215;
   destLng = -77.0298;
-  selectedProfile: 'BICYCLE' | 'WALKING' | 'CAR' = 'BICYCLE';
+  selectedProfile: TransportMode = 'BICYCLE';
   enableAiOptimization = true;
   loading = false;
   planResult: RoutePlanResponse | null = null;
   recordedBanner = '';
   activePresetIndex = 0;
+
+  readonly modeOptions: { mode: TransportMode; icon: string; labelKey: string; emission: string }[] = [
+    { mode: 'BICYCLE', icon: 'bike', labelKey: 'routes.modeBike', emission: '0 g CO₂/km' },
+    { mode: 'WALKING', icon: 'walk', labelKey: 'routes.modeWalk', emission: '0 g CO₂/km' },
+    { mode: 'ELECTRIC_SCOOTER', icon: 'scooter', labelKey: 'routes.modeScooter', emission: '15 g CO₂/km' },
+    { mode: 'PUBLIC_TRANSIT', icon: 'bus', labelKey: 'routes.modeTransit', emission: '45 g CO₂/km' },
+    { mode: 'CARPOOL', icon: 'carpool', labelKey: 'routes.modeCarpool', emission: '85 g CO₂/km' },
+    { mode: 'CAR_SOLO', icon: 'car', labelKey: 'routes.modeCar', emission: '170 g CO₂/km' }
+  ];
 
   presets: LimaPreset[] = [
     {
@@ -663,7 +649,6 @@ export class RoutesPlannerComponent implements OnInit, AfterViewInit, OnDestroy 
   }
 
   private executeRoutePlanRequest(): void {
-    this.loading = true;
     const requestId = ++this.planRequestId;
     const req = {
       origin: { latitude: this.originLat, longitude: this.originLng },
@@ -671,6 +656,16 @@ export class RoutesPlannerComponent implements OnInit, AfterViewInit, OnDestroy 
       selectedProfile: this.selectedProfile,
       enableAiOptimization: this.enableAiOptimization
     };
+
+    const cached = this.api.getCachedRoutePlan(req);
+    if (cached) {
+      this.planResult = cached;
+      this.loading = false;
+      this.drawRoutesOnMap(cached);
+      return;
+    }
+
+    this.loading = true;
     // Se quita al instante el trazado anterior para no mostrar una ruta vieja.
     this.clearMapLayers();
     let backendArrived = false;
@@ -679,7 +674,11 @@ export class RoutesPlannerComponent implements OnInit, AfterViewInit, OnDestroy 
     if (this.isBrowser) {
       this.api.previewStreetPlan(req).then(preview => {
         if (preview && !backendArrived && requestId === this.planRequestId) {
-          this.zone.run(() => this.drawRoutesOnMap(preview));
+          this.zone.run(() => {
+            this.planResult = preview;
+            this.loading = false;
+            this.drawRoutesOnMap(preview);
+          });
         }
       });
     }
@@ -713,9 +712,20 @@ export class RoutesPlannerComponent implements OnInit, AfterViewInit, OnDestroy 
   }
 
   modeLabel(opt: RouteOption): string {
-    if (opt.mode === 'CAR_SOLO') return this.i18n.t('routes.modeCar');
-    if (opt.mode === 'WALKING') return this.i18n.t('routes.modeWalk');
-    return this.i18n.t('routes.modeBike');
+    switch (opt.mode) {
+      case 'CAR_SOLO':
+        return this.i18n.t('routes.modeCar');
+      case 'WALKING':
+        return this.i18n.t('routes.modeWalk');
+      case 'ELECTRIC_SCOOTER':
+        return this.i18n.t('routes.modeScooter');
+      case 'PUBLIC_TRANSIT':
+        return this.i18n.t('routes.modeTransit');
+      case 'CARPOOL':
+        return this.i18n.t('routes.modeCarpool');
+      default:
+        return this.i18n.t('routes.modeBike');
+    }
   }
 
   maxCo2(res: RoutePlanResponse): number {
@@ -736,9 +746,20 @@ export class RoutesPlannerComponent implements OnInit, AfterViewInit, OnDestroy 
   translateRouteTitle(opt: RouteOption): string {
     if (opt.id === 'route-baseline-car') return this.i18n.t('routes.result.carTitle');
     if (opt.id === 'route-standard-direct') {
-      return opt.mode === 'WALKING'
-        ? this.i18n.t('routes.result.walkDirectTitle')
-        : this.i18n.t('routes.result.bikeDirectTitle');
+      switch (opt.mode) {
+        case 'WALKING':
+          return this.i18n.t('routes.result.walkDirectTitle');
+        case 'ELECTRIC_SCOOTER':
+          return this.i18n.t('routes.result.scooterDirectTitle');
+        case 'PUBLIC_TRANSIT':
+          return this.i18n.t('routes.result.transitDirectTitle');
+        case 'CARPOOL':
+          return this.i18n.t('routes.result.carpoolDirectTitle');
+        case 'CAR_SOLO':
+          return this.i18n.t('routes.result.carTitle');
+        default:
+          return this.i18n.t('routes.result.bikeDirectTitle');
+      }
     }
     if (opt.id === 'route-ai-green-corridor') {
       return opt.isAiRecommended
