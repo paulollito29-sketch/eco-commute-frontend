@@ -86,6 +86,7 @@ type ModeFilter = TransportMode | 'ALL';
                   [(ngModel)]="form.originName"
                   (ngModelChange)="onTripOriginQuery($event)"
                   (focus)="onTripOriginFocus()"
+                  (blur)="onTripOriginBlur()"
                   name="originName"
                   required
                   [placeholder]="i18n.t('trips.originPlaceholder')"
@@ -131,6 +132,7 @@ type ModeFilter = TransportMode | 'ALL';
                   [(ngModel)]="form.destinationName"
                   (ngModelChange)="onTripDestQuery($event)"
                   (focus)="onTripDestFocus()"
+                  (blur)="onTripDestBlur()"
                   name="destinationName"
                   required
                   [placeholder]="i18n.t('trips.destinationPlaceholder')"
@@ -174,13 +176,11 @@ type ModeFilter = TransportMode | 'ALL';
                   <input
                     matInput
                     type="number"
-                    step="any"
-                    min="0.1"
-                    inputmode="decimal"
-                    [ngModel]="form.distanceKm"
-                    (ngModelChange)="onDistanceChange($event)"
+                    [value]="form.distanceKm"
                     name="distanceKm"
-                    required
+                    readonly
+                    disabled
+                    aria-readonly="true"
                   />
                 </mat-form-field>
                 <mat-form-field appearance="outline">
@@ -391,7 +391,6 @@ export class TripsComponent implements OnInit {
 
   private tripOriginTimer: ReturnType<typeof setTimeout> | null = null;
   private tripDestTimer: ReturnType<typeof setTimeout> | null = null;
-  private distanceEditedManually = false;
   tripOriginSuggestions: LimaPlaceSuggestion[] = [];
   tripDestSuggestions: LimaPlaceSuggestion[] = [];
 
@@ -454,20 +453,37 @@ export class TripsComponent implements OnInit {
     this.recomputeTripDistanceAndDuration();
   }
 
-  onDistanceChange(raw: number | string | null): void {
-    this.distanceEditedManually = true;
-    if (raw === null || raw === '') {
-      this.form.distanceKm = raw as unknown as number;
-      return;
+  onTripOriginBlur(): void {
+    if (!this.form.originName?.trim()) return;
+    const resolved = this.limaPlaces.resolveBestCoordinates(
+      this.form.originName,
+      this.tripOriginSuggestions,
+      this.form.originLat,
+      this.form.originLng
+    );
+    if (resolved.matchedPlace && (resolved.lat !== this.form.originLat || resolved.lng !== this.form.originLng)) {
+      this.form.originLat = resolved.lat;
+      this.form.originLng = resolved.lng;
+      this.recomputeTripDistanceAndDuration();
     }
-    const parsed = typeof raw === 'number' ? raw : Number(String(raw).replace(',', '.'));
-    if (!Number.isNaN(parsed)) {
-      this.form.distanceKm = parsed;
+  }
+
+  onTripDestBlur(): void {
+    if (!this.form.destinationName?.trim()) return;
+    const resolved = this.limaPlaces.resolveBestCoordinates(
+      this.form.destinationName,
+      this.tripDestSuggestions,
+      this.form.destinationLat,
+      this.form.destinationLng
+    );
+    if (resolved.matchedPlace && (resolved.lat !== this.form.destinationLat || resolved.lng !== this.form.destinationLng)) {
+      this.form.destinationLat = resolved.lat;
+      this.form.destinationLng = resolved.lng;
+      this.recomputeTripDistanceAndDuration();
     }
   }
 
   private recomputeTripDistanceAndDuration(): void {
-    if (this.distanceEditedManually) return;
     const oLat = this.form.originLat;
     const oLng = this.form.originLng;
     const dLat = this.form.destinationLat;
@@ -487,6 +503,7 @@ export class TripsComponent implements OnInit {
 
   ngOnInit(): void {
     const qp = this.route?.snapshot?.queryParamMap;
+    let hasQueryDistance = false;
     if (qp) {
       const origin = qp.get('origin');
       const destination = qp.get('destination');
@@ -495,9 +512,15 @@ export class TripsComponent implements OnInit {
       const mode = qp.get('mode') as TransportMode | null;
       if (origin) this.form.originName = origin;
       if (destination) this.form.destinationName = destination;
-      if (!Number.isNaN(distance) && distance > 0) this.form.distanceKm = distance;
+      if (!Number.isNaN(distance) && distance > 0) {
+        this.form.distanceKm = distance;
+        hasQueryDistance = true;
+      }
       if (!Number.isNaN(duration) && duration > 0) this.form.durationMinutes = duration;
       if (mode && this.transportModes.includes(mode)) this.form.transportMode = mode;
+    }
+    if (!hasQueryDistance) {
+      this.recomputeTripDistanceAndDuration();
     }
     this.loadTrips();
   }
@@ -576,6 +599,8 @@ export class TripsComponent implements OnInit {
   }
 
   saveTrip(): void {
+    this.onTripOriginBlur();
+    this.onTripDestBlur();
     const check = new FormCheck(this.i18n)
       .rule(!!this.form.transportMode, 'trips.errModeRequired')
       .text(this.form.originName, 'trips.origin', { max: 150 })
@@ -601,7 +626,6 @@ export class TripsComponent implements OnInit {
             co2: Math.round(updated.co2SavedGrams)
           });
           this.editingTripId = null;
-          this.distanceEditedManually = false;
           this.loadTrips();
         },
         error: err => this.showError(err)
@@ -614,7 +638,6 @@ export class TripsComponent implements OnInit {
             points: created.pointsEarned
           });
           this.justAddedId = created.id;
-          this.distanceEditedManually = false;
           setTimeout(() => (this.justAddedId = null), 2400);
           this.flyPoints(created.pointsEarned);
           this.loadTrips();
@@ -674,7 +697,6 @@ export class TripsComponent implements OnInit {
 
   startEdit(t: TripResponse): void {
     this.editingTripId = t.id;
-    this.distanceEditedManually = true;
     this.form = {
       transportMode: t.transportMode,
       originName: t.originName,
@@ -691,7 +713,6 @@ export class TripsComponent implements OnInit {
 
   cancelEdit(): void {
     this.editingTripId = null;
-    this.distanceEditedManually = false;
     this.feedbackMsg = '';
   }
 

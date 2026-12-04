@@ -48,15 +48,23 @@ describe('TripsComponent', () => {
     expect(() => fixture.detectChanges()).not.toThrow();
   });
 
-  it('permite editar la distancia con decimales sin que se sobrescriba al elegir un lugar', () => {
-    component.onDistanceChange('3.28');
-    expect(component.form.distanceKm).toBe(3.28);
-
-    component.selectTripOrigin('Surco');
-    expect(component.form.distanceKm).toBe(3.28);
+  it('mantiene la distancia como solo lectura mientras duracion sigue editable', () => {
+    fixture.detectChanges();
+    const distInput = fixture.nativeElement.querySelector('input[name="distanceKm"]') as HTMLInputElement;
+    const durInput = fixture.nativeElement.querySelector('input[name="durationMinutes"]') as HTMLInputElement;
+    expect(distInput).toBeTruthy();
+    expect(distInput.readOnly).toBeTrue();
+    expect(distInput.disabled).toBeTrue();
+    expect(durInput.disabled).toBeFalse();
   });
 
-  it('conserva la distancia al editar un viaje y permite modificarla libremente', () => {
+  it('recalcula la distancia automaticamente segun origen y destino al crear y al editar', () => {
+    fixture.detectChanges();
+    const initialDist = component.form.distanceKm;
+
+    component.selectTripOrigin('Surco');
+    expect(component.form.distanceKm).not.toBe(initialDist);
+
     component.startEdit({
       id: 'trip-99',
       transportMode: 'BICYCLE',
@@ -80,9 +88,9 @@ describe('TripsComponent', () => {
     });
     expect(component.form.distanceKm).toBe(7.45);
 
-    component.onDistanceChange('9,75');
-    expect(component.form.distanceKm).toBe(9.75);
-    component.selectTripDest('Barranco');
-    expect(component.form.distanceKm).toBe(9.75);
+    component.form.destinationName = 'Barranco';
+    component.onTripDestBlur();
+    expect(component.form.distanceKm).not.toBe(7.45);
+    expect(component.form.distanceKm).toBeGreaterThan(0);
   });
 });
